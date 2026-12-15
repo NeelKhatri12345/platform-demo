@@ -70,3 +70,48 @@ jobs:
         if: always()
         run: |
           docker rm -f "platform-demo-ci-${{ github.run_id }}" || true
+
+  publish:
+    name: Publish to ECR
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::476646938431:role/meadp-github-actions-platform-demo
+          aws-region: ap-south-1
+          role-session-name: github-actions-publish-${{ github.run_id }}
+          allowed-account-ids: "476646938431"
+
+      - name: Log in to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2.1.7
+
+      - name: Build and push Docker image
+        env:
+          IMAGE_URI: 476646938431.dkr.ecr.ap-south-1.amazonaws.com/meadp/platform-demo-fastapi-app:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -t "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+
+      - name: Published image summary
+        env:
+          IMAGE_URI: 476646938431.dkr.ecr.ap-south-1.amazonaws.com/meadp/platform-demo-fastapi-app:${{ github.sha }}
+        run: |
+          {
+            echo "## Published Docker image"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Image URI | \`${IMAGE_URI}\` |"
+            echo "| Commit SHA | \`${{ github.sha }}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
