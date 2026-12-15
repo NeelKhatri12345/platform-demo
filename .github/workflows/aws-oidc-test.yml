@@ -1,0 +1,58 @@
+name: AWS OIDC Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify-aws-oidc:
+    name: verify-aws-oidc
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ensure workflow runs from main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::This workflow must be run manually from the main branch (current ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::476646938431:role/meadp-github-actions-platform-demo
+          aws-region: ap-south-1
+          role-session-name: github-actions-${{ github.run_id }}
+          allowed-account-ids: "476646938431"
+
+      - name: Verify AWS caller identity
+        env:
+          EXPECTED_ACCOUNT: "476646938431"
+          EXPECTED_ARN_FRAGMENT: "assumed-role/meadp-github-actions-platform-demo/"
+        run: |
+          set -euo pipefail
+
+          identity="$(aws sts get-caller-identity --output json)"
+          account="$(echo "$identity" | jq -r '.Account')"
+          arn="$(echo "$identity" | jq -r '.Arn')"
+
+          if [ "$account" != "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::Expected AWS account ${EXPECTED_ACCOUNT}, got ${account}"
+            echo "$identity"
+            exit 1
+          fi
+
+          case "$arn" in
+            *"${EXPECTED_ARN_FRAGMENT}"*) ;;
+            *)
+              echo "::error::Expected caller ARN to contain ${EXPECTED_ARN_FRAGMENT}, got ${arn}"
+              echo "$identity"
+              exit 1
+              ;;
+          esac
+
+          echo "Verified AWS identity:"
+          echo "$identity"
