@@ -1,0 +1,261 @@
+name: Promote to Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Verified development image tag (full 40-char Git commit SHA) to promote to production"
+        required: true
+        type: string
+        default: b1de0e9f7b555831d2f351c44321eddb00ea7b4b
+      expected_digest:
+        description: "Expected SHA-256 digest of the ECR image for the given tag (sha256:<64 hex chars>)"
+        required: true
+        type: string
+        default: "sha256:92b8d92cbfb2d6f0d78d1b49bffba8d3e3d3915fbf252b0a1281f5be740a0acd"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+jobs:
+  promote-prod:
+    name: promote-prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Ensure workflow runs from main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::This workflow must be run manually from the main branch (current ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - name: Validate inputs
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${IMAGE_TAG}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::image_tag must be a full 40-character lowercase hex commit SHA."
+            exit 1
+          fi
+
+          if ! [[ "${EXPECTED_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::expected_digest must match sha256:<64 lowercase hex characters>."
+            exit 1
+          fi
+
+          echo "Inputs validated."
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::476646938431:role/meadp-github-actions-platform-demo
+          aws-region: ap-south-1
+          role-session-name: github-actions-promote-prod-${{ github.run_id }}
+          allowed-account-ids: "476646938431"
+
+      - name: Verify ECR image digest
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+          ECR_REPOSITORY: meadp/platform-demo-fastapi-app
+        run: |
+          set -euo pipefail
+
+          response="$(
+            aws ecr batch-get-image \
+              --repository-name "${ECR_REPOSITORY}" \
+              --image-ids "imageTag=${IMAGE_TAG}" \
+              --output json
+          )"
+
+          failure_count="$(echo "${response}" | jq '.failures | length')"
+          image_count="$(echo "${response}" | jq '.images | length')"
+
+          if [ "${failure_count}" -gt 0 ]; then
+            echo "::error::ECR batch-get-image returned failures for tag ${IMAGE_TAG} in ${ECR_REPOSITORY}."
+            echo "${response}" | jq '.failures'
+            exit 1
+          fi
+
+          if [ "${image_count}" -eq 0 ]; then
+            echo "::error::No image found for tag ${IMAGE_TAG} in ${ECR_REPOSITORY}."
+            exit 1
+          fi
+
+          actual_digest="$(echo "${response}" | jq -r '.images[0].imageId.imageDigest')"
+
+          if [ -z "${actual_digest}" ] || [ "${actual_digest}" = "null" ]; then
+            echo "::error::Could not retrieve a digest for tag ${IMAGE_TAG} in ${ECR_REPOSITORY}."
+            exit 1
+          fi
+
+          if [ "${actual_digest}" != "${EXPECTED_DIGEST}" ]; then
+            echo "::error::Digest mismatch for tag ${IMAGE_TAG}. Expected ${EXPECTED_DIGEST}, got ${actual_digest}. Refusing to deploy."
+            exit 1
+          fi
+
+          echo "Digest verified: ${actual_digest}"
+          echo "ACTUAL_DIGEST=${actual_digest}" >> "${GITHUB_ENV}"
+
+      - name: Send production deployment command
+        id: send_command
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          DOCUMENT_NAME: meadp-deploy-platform-demo-prod
+          INSTANCE_ID: i-0af83cdcf9aaefad4
+        run: |
+          set -euo pipefail
+
+          comment="manual production promotion with verified image digest"
+
+          parameters_json="$(jq -n --arg tag "${IMAGE_TAG}" '{ImageTag: [$tag]}')"
+
+          command_id="$(
+            aws ssm send-command \
+              --document-name "${DOCUMENT_NAME}" \
+              --instance-ids "${INSTANCE_ID}" \
+              --comment "${comment}" \
+              --parameters "${parameters_json}" \
+              --query Command.CommandId \
+              --output text
+          )"
+
+          if ! [[ "${command_id}" =~ ^[a-f0-9-]{36}$ ]]; then
+            echo "::error::Unexpected or missing SSM CommandId returned: '${command_id}'"
+            exit 1
+          fi
+
+          echo "SSM CommandId: ${command_id}"
+          echo "COMMAND_ID=${command_id}" >> "${GITHUB_ENV}"
+
+      - name: Wait for production deployment to complete
+        env:
+          INSTANCE_ID: i-0af83cdcf9aaefad4
+          POLL_INTERVAL_SECONDS: "10"
+          MAX_WAIT_SECONDS: "720"
+        run: |
+          set -euo pipefail
+
+          terminal_failure_statuses=(
+            Failed
+            Cancelled
+            TimedOut
+            DeliveryTimedOut
+            ExecutionTimedOut
+            Undeliverable
+            Terminated
+          )
+
+          is_terminal_failure() {
+            local status="$1"
+            local item
+            for item in "${terminal_failure_statuses[@]}"; do
+              if [ "${status}" = "${item}" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          print_invocation_output() {
+            local invocation_json="$1"
+            local stdout stderr response_code
+            stdout="$(echo "${invocation_json}" | jq -r '.StandardOutputContent // empty')"
+            stderr="$(echo "${invocation_json}" | jq -r '.StandardErrorContent // empty')"
+            response_code="$(echo "${invocation_json}" | jq -r '.ResponseCode // empty')"
+
+            if [ -n "${stdout}" ]; then
+              echo "--- StandardOutputContent ---"
+              echo "${stdout}"
+            fi
+            if [ -n "${stderr}" ]; then
+              echo "--- StandardErrorContent ---"
+              echo "${stderr}"
+            fi
+            if [ -n "${response_code}" ] && [ "${response_code}" != "null" ]; then
+              echo "ResponseCode: ${response_code}"
+            fi
+          }
+
+          elapsed=0
+          final_status="TimedOut (workflow waiter)"
+
+          while [ "${elapsed}" -lt "${MAX_WAIT_SECONDS}" ]; do
+            set +e
+            invocation_json="$(
+              aws ssm get-command-invocation \
+                --command-id "${COMMAND_ID}" \
+                --instance-id "${INSTANCE_ID}" \
+                --output json 2>&1
+            )"
+            aws_exit=$?
+            set -e
+
+            if [ "${aws_exit}" -ne 0 ]; then
+              if echo "${invocation_json}" | grep -q 'InvocationDoesNotExist'; then
+                echo "Invocation not yet available (${elapsed}s elapsed); waiting ${POLL_INTERVAL_SECONDS}s..."
+                sleep "${POLL_INTERVAL_SECONDS}"
+                elapsed=$((elapsed + POLL_INTERVAL_SECONDS))
+                continue
+              fi
+              echo "::error::aws ssm get-command-invocation failed"
+              echo "${invocation_json}"
+              echo "FINAL_STATUS=Error" >> "${GITHUB_ENV}"
+              exit 1
+            fi
+
+            status="$(echo "${invocation_json}" | jq -r '.Status')"
+            echo "SSM status (${elapsed}s): ${status}"
+
+            if [ "${status}" = "Success" ]; then
+              print_invocation_output "${invocation_json}"
+              echo "FINAL_STATUS=Success" >> "${GITHUB_ENV}"
+              exit 0
+            fi
+
+            if is_terminal_failure "${status}"; then
+              echo "::error::SSM command ended with status: ${status}"
+              print_invocation_output "${invocation_json}"
+              echo "FINAL_STATUS=${status}" >> "${GITHUB_ENV}"
+              exit 1
+            fi
+
+            sleep "${POLL_INTERVAL_SECONDS}"
+            elapsed=$((elapsed + POLL_INTERVAL_SECONDS))
+          done
+
+          echo "::error::Timed out after ${MAX_WAIT_SECONDS}s waiting for SSM command ${COMMAND_ID}"
+          echo "FINAL_STATUS=${final_status}" >> "${GITHUB_ENV}"
+          exit 1
+
+      - name: Job summary
+        if: always()
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+          ECR_REPOSITORY_URI: 476646938431.dkr.ecr.ap-south-1.amazonaws.com/meadp/platform-demo-fastapi-app
+          INSTANCE_ID: i-0af83cdcf9aaefad4
+        run: |
+          {
+            echo "## Production promotion"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Environment | production |"
+            echo "| Image tag | \`${IMAGE_TAG}\` |"
+            echo "| Expected digest | \`${EXPECTED_DIGEST}\` |"
+            echo "| ECR repository URI | \`${ECR_REPOSITORY_URI}\` |"
+            echo "| Production instance | \`${INSTANCE_ID}\` |"
+            echo "| SSM CommandId | \`${COMMAND_ID:-not created}\` |"
+            echo "| Final SSM status | \`${FINAL_STATUS:-not reached}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
