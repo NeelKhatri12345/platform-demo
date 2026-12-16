@@ -1,0 +1,107 @@
+name: Build Rollback Test Image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-rollback-test-image:
+    name: build-rollback-test-image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ensure workflow runs from main
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::This workflow must be run manually from the main branch (current ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::476646938431:role/meadp-github-actions-platform-demo
+          aws-region: ap-south-1
+          role-session-name: github-actions-rollback-test-${{ github.run_id }}
+          allowed-account-ids: "476646938431"
+
+      - name: Log in to Amazon ECR
+        env:
+          AWS_REGION: ap-south-1
+          ECR_REGISTRY: 476646938431.dkr.ecr.ap-south-1.amazonaws.com
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "${AWS_REGION}" \
+            | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+      - name: Generate unique rollback-test image tag
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          input_string="${GITHUB_SHA}${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}rollback-test"
+          image_tag="$(printf '%s' "${input_string}" | sha256sum | cut -c1-40)"
+
+          if ! [[ "${image_tag}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Generated image tag is not a 40-character lowercase hex string: '${image_tag}'"
+            exit 1
+          fi
+
+          echo "Generated rollback-test image tag: ${image_tag}"
+          echo "IMAGE_TAG=${image_tag}" >> "${GITHUB_ENV}"
+
+      - name: Create temporary unhealthy Dockerfile
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          dockerfile_path="${RUNNER_TEMP}/Dockerfile.rollback-test"
+
+          cat > "${dockerfile_path}" <<'EOF'
+          FROM alpine:3.22
+          LABEL purpose="temporary-rollback-test"
+          USER nobody
+          CMD ["sh", "-c", "echo 'Intentional rollback test: API server is not running'; sleep 3600"]
+          EOF
+
+          echo "DOCKERFILE_PATH=${dockerfile_path}" >> "${GITHUB_ENV}"
+          echo "Temporary Dockerfile written to ${dockerfile_path}"
+          cat "${dockerfile_path}"
+
+      - name: Build and push rollback test image
+        env:
+          ECR_REPOSITORY_URI: 476646938431.dkr.ecr.ap-south-1.amazonaws.com/meadp/platform-demo-fastapi-app
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          image_uri="${ECR_REPOSITORY_URI}:${IMAGE_TAG}"
+
+          docker build -t "${image_uri}" -f "${DOCKERFILE_PATH}" "${RUNNER_TEMP}"
+          docker push "${image_uri}"
+
+          echo "IMAGE_URI=${image_uri}" >> "${GITHUB_ENV}"
+          echo "Pushed rollback test image: ${image_uri}"
+
+      - name: Print rollback test image details
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "Rollback test image tag: ${IMAGE_TAG:-not generated}"
+          echo "Rollback test image URI: ${IMAGE_URI:-not pushed}"
+
+          {
+            echo "## Rollback test image"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Purpose | Disposable unhealthy image for testing the Development SSM rollback mechanism |"
+            echo "| ECR repository | \`meadp/platform-demo-fastapi-app\` |"
+            echo "| Image tag | \`${IMAGE_TAG:-not generated}\` |"
+            echo "| Image URI | \`${IMAGE_URI:-not pushed}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
